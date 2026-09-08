@@ -1,6 +1,8 @@
 import struct
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 from pixai_downloader import (
@@ -17,7 +19,9 @@ from pixai_downloader import (
     extract_images,
     extension_from_content_type,
     ImageToDownload,
+    PixAIWebSession,
     register_local_image_names,
+    _terminate_process_tree,
 )
 
 
@@ -250,6 +254,41 @@ class PixAIDownloaderTests(unittest.TestCase):
         self.assertIn(b"XMP ", updated)
         self.assertIn(xmp, updated)
         self.assertEqual(struct.unpack("<I", updated[4:8])[0], len(updated) - 8)
+
+    def test_terminates_only_the_owned_process_tree(self):
+        process = Mock()
+        process.pid = 4321
+        process.poll.return_value = None
+        process.wait.return_value = 0
+
+        with patch(
+            "pixai_downloader.subprocess.run",
+            return_value=subprocess.CompletedProcess(["taskkill"], 0),
+        ) as run:
+            self.assertTrue(
+                _terminate_process_tree(
+                    process,
+                    reason="test",
+                )
+            )
+
+        run.assert_called_once()
+        self.assertEqual(
+            run.call_args.args[0],
+            ["taskkill", "/PID", "4321", "/T", "/F"],
+        )
+        process.wait.assert_called_once_with(timeout=15)
+
+    def test_existing_cdp_connection_is_not_terminated(self):
+        session = PixAIWebSession(Path(".pixai-chrome-profile"), headless=True)
+        playwright = Mock()
+        session._playwright = playwright
+
+        with patch("pixai_downloader._terminate_process_tree") as terminate:
+            session.__exit__(None, None, None)
+
+        terminate.assert_not_called()
+        playwright.stop.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -120,6 +120,67 @@ def _wait_for_cdp(port: int, timeout_ms: int) -> dict[str, Any]:
     )
 
 
+def _terminate_process_tree(process: Any, *, reason: str) -> bool:
+    """Terminate only the process tree rooted at a process started by us."""
+
+    if process is None:
+        return False
+
+    pid = getattr(process, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        LOGGER.warning("終了対象のChrome PIDを確認できませんでした。理由: %s", reason)
+        return False
+
+    # A live Popen handle identifies this run's process. If it has already
+    # exited, never send taskkill to a possibly recycled PID.
+    try:
+        if process.poll() is not None:
+            return False
+    except BaseException as exc:
+        LOGGER.warning("Chromeの終了前確認に失敗したため、終了を見送ります (PID=%s): %s", pid, exc)
+        return False
+
+    if os.name == "nt":
+        try:
+            result = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            LOGGER.warning("専用Chromeのプロセスツリー終了に失敗しました (PID=%s): %s", pid, exc)
+            return False
+
+        # The browser may exit between poll() and taskkill. In that case the
+        # Popen handle is already signaled and there is no safe PID to retry.
+        if result.returncode != 0 and process.poll() is None:
+            LOGGER.warning(
+                "専用Chromeのプロセスツリー終了に失敗しました (PID=%s, code=%s)",
+                pid,
+                result.returncode,
+            )
+            return False
+    else:
+        # The project runs on Windows, but keep a safe single-process fallback
+        # for tests and non-Windows development environments.
+        try:
+            process.terminate()
+        except (OSError, ProcessLookupError) as exc:
+            LOGGER.warning("Chromeの終了に失敗しました (PID=%s): %s", pid, exc)
+            return False
+
+    try:
+        process.wait(timeout=15)
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOGGER.warning("専用Chromeの終了待ちに失敗しました (PID=%s): %s", pid, exc)
+        return False
+
+    LOGGER.info("今回の実行で起動した専用Chromeをプロセスツリーごと終了しました (PID=%s, 理由=%s)", pid, reason)
+    return True
+
+
 def compact_timestamp(value: str | None) -> str:
     """Return a filename-safe timestamp, or ``unknown`` for missing values."""
 
@@ -636,6 +697,7 @@ class PixAIWebSession:
         self._task_operation_name: str | None = None
         self._authorization: str | None = None
         self._browser_id: str | None = None
+        self._owned_chrome_process: Any = None
         self._closing = False
 
     @property
@@ -679,68 +741,90 @@ class PixAIWebSession:
             # an exception to the console during normal shutdown.
             return
 
-    def __enter__(self) -> "PixAIWebSession":
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError as exc:
-            raise PixAIError(
-                "Playwrightが見つかりません。`python -m pip install -r requirements.txt` を実行してください。"
-            ) from exc
+    def _cleanup(self, *, reason: str) -> None:
+        """Disconnect Playwright and clean up only a headless Chrome we started."""
 
-        self._playwright = sync_playwright().start()
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        if _cdp_version(self.cdp_port) is None:
-            chrome_path = _find_chrome_executable()
-            chrome_args = [
-                str(chrome_path),
-                f"--remote-debugging-port={self.cdp_port}",
-                f"--remote-allow-origins=http://localhost:{self.cdp_port}",
-                f"--user-data-dir={self.profile_dir.resolve()}",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--headless=new" if self.headless else "--start-maximized",
-                SITE_URL,
-            ]
-            creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            try:
-                subprocess.Popen(
-                    chrome_args,
-                    cwd=str(self.profile_dir.resolve()),
-                    creationflags=creation_flags,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except OSError as exc:
-                raise PixAIError(f"通常版Chromeを起動できませんでした: {exc}") from exc
-            _wait_for_cdp(self.cdp_port, self.timeout_ms)
-
-        try:
-            self._browser = self._playwright.chromium.connect_over_cdp(
-                f"http://127.0.0.1:{self.cdp_port}",
-                timeout=self.timeout_ms,
-            )
-        except Exception as exc:
-            raise PixAIError(f"通常版Chromeへ接続できませんでした: {exc}") from exc
-
-        self._context = self._browser.contexts[0] if self._browser.contexts else None
-        if self._context is None:
-            raise PixAIError("通常版Chromeにブラウザコンテキストがありません。")
-        pixai_pages = [page for page in self._context.pages if "pixai.art" in (page.url or "")]
-        self.page = pixai_pages[0] if pixai_pages else self._context.new_page()
-        self.page.set_default_timeout(self.timeout_ms)
-        self.page.on("request", self._capture_task_request)
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
-        # リスナーを外して接続だけ切り、ログイン済みの通常Chromeは終了させない。
         self._closing = True
         if self.page is not None:
             try:
                 self.page.remove_listener("request", self._capture_task_request)
-            except Exception:
+            except BaseException:
                 pass
+
         if self._playwright is not None:
-            self._playwright.stop()
+            try:
+                # Disconnect only. Existing user Chrome must never be closed
+                # through the Playwright connection.
+                self._playwright.stop()
+            except BaseException as exc:
+                LOGGER.debug("Playwright接続の終了中に例外を無視しました: %s", exc)
+            finally:
+                self._playwright = None
+
+        owned_process = self._owned_chrome_process
+        self._owned_chrome_process = None
+        if self.headless and owned_process is not None:
+            _terminate_process_tree(owned_process, reason=reason)
+
+    def __enter__(self) -> "PixAIWebSession":
+        try:
+            try:
+                from playwright.sync_api import sync_playwright
+            except ImportError as exc:
+                raise PixAIError(
+                    "Playwrightが見つかりません。`python -m pip install -r requirements.txt` を実行してください。"
+                ) from exc
+
+            self._playwright = sync_playwright().start()
+            self.profile_dir.mkdir(parents=True, exist_ok=True)
+            if _cdp_version(self.cdp_port) is None:
+                chrome_path = _find_chrome_executable()
+                chrome_args = [
+                    str(chrome_path),
+                    f"--remote-debugging-port={self.cdp_port}",
+                    f"--remote-allow-origins=http://localhost:{self.cdp_port}",
+                    f"--user-data-dir={self.profile_dir.resolve()}",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--headless=new" if self.headless else "--start-maximized",
+                    SITE_URL,
+                ]
+                creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                try:
+                    self._owned_chrome_process = subprocess.Popen(
+                        chrome_args,
+                        cwd=str(self.profile_dir.resolve()),
+                        creationflags=creation_flags,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except OSError as exc:
+                    raise PixAIError(f"通常版Chromeを起動できませんでした: {exc}") from exc
+                _wait_for_cdp(self.cdp_port, self.timeout_ms)
+
+            try:
+                self._browser = self._playwright.chromium.connect_over_cdp(
+                    f"http://127.0.0.1:{self.cdp_port}",
+                    timeout=self.timeout_ms,
+                )
+            except Exception as exc:
+                raise PixAIError(f"通常版Chromeへ接続できませんでした: {exc}") from exc
+
+            self._context = self._browser.contexts[0] if self._browser.contexts else None
+            if self._context is None:
+                raise PixAIError("通常版Chromeにブラウザコンテキストがありません。")
+            pixai_pages = [page for page in self._context.pages if "pixai.art" in (page.url or "")]
+            self.page = pixai_pages[0] if pixai_pages else self._context.new_page()
+            self.page.set_default_timeout(self.timeout_ms)
+            self.page.on("request", self._capture_task_request)
+            return self
+        except BaseException:
+            # __exit__ is not called when __enter__ itself fails.
+            self._cleanup(reason="起動または接続中の例外")
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self._cleanup(reason="処理完了")
 
     def _navigate_and_capture(self) -> None:
         self._task_query_url = None
