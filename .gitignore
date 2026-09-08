@@ -1,0 +1,8 @@
+.pixai-profile/
+.pixai-chrome-profile/
+.pixai-state.json
+downloads/
+*.log
+__pycache__/
+.pytest_cache/
+.venv/
