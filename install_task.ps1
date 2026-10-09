@@ -1,10 +1,13 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateRange(5, 1440)]
     [int]$IntervalMinutes = 10,
 
     [ValidatePattern('^\d{4}-\d{2}-\d{2}$')]
     [string]$MinimumCreatedDate = '2026-08-07',
+
+    [ValidateRange(5, 720)]
+    [int]$MaxRuntimeMinutes = 60,
 
     [string]$TaskName = 'PixAI Downloader - after 2026-08-07'
 )
@@ -31,6 +34,7 @@ $actionArguments = @(
     '//NoLogo'
     "`"$launcherPath`""
     $MinimumCreatedDate
+    $MaxRuntimeMinutes
 ) -join ' '
 
 $action = New-ScheduledTaskAction `
@@ -51,17 +55,20 @@ $principal = New-ScheduledTaskPrincipal `
 
 $settings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes $MaxRuntimeMinutes) `
     -StartWhenAvailable
 
-Register-ScheduledTask `
-    -TaskName $TaskName `
-    -Action $action `
-    -Trigger $trigger `
-    -Principal $principal `
-    -Settings $settings `
-    -Description "PixAIの${MinimumCreatedDate}より後に生成された未取得画像を${IntervalMinutes}分間隔で保存します。" `
-    -Force `
-    -ErrorAction Stop | Out-Null
+$registerParameters = @{
+    TaskName = $TaskName
+    Action = $action
+    Trigger = $trigger
+    Principal = $principal
+    Settings = $settings
+    Description = "PixAIの${MinimumCreatedDate}より後に生成された未取得画像を${IntervalMinutes}分間隔で保存します。1回${MaxRuntimeMinutes}分で打ち切ります。"
+    Force = $true
+    ErrorAction = 'Stop'
+}
+Register-ScheduledTask @registerParameters | Out-Null
 
 Write-Host "タスクを登録しました: $TaskName"
-Write-Host "間隔: ${IntervalMinutes}分 / 対象: 日本時間${MinimumCreatedDate}より後"
+Write-Host "間隔: ${IntervalMinutes}分 / 1回の上限: ${MaxRuntimeMinutes}分 / 対象: 日本時間${MinimumCreatedDate}より後"

@@ -1,10 +1,13 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidatePattern('^\d{4}-\d{2}-\d{2}$')]
     [string]$MinimumCreatedDate = '2026-08-07',
 
     [ValidateRange(1, 32)]
     [int]$Workers = 8,
+
+    [ValidateRange(5, 720)]
+    [int]$MaxRuntimeMinutes = 60,
 
     [switch]$AllowFullscreen
 )
@@ -13,6 +16,34 @@ $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $venvPython = Join-Path $projectRoot '.venv\Scripts\python.exe'
 $scriptPath = Join-Path $projectRoot 'pixai_downloader.py'
 $logPath = Join-Path $projectRoot 'pixai-downloader.log'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+function Write-RunLog {
+    param([string]$Message)
+
+    $line = "$(Get-Date -Format o) INFO $Message`r`n"
+    [System.IO.File]::AppendAllText($logPath, $line, $utf8NoBom)
+}
+
+function Stop-ChildProcessTree {
+    param([System.Diagnostics.Process]$Process)
+
+    if ($null -eq $Process) {
+        return
+    }
+
+    try {
+        $Process.Refresh()
+        if (-not $Process.HasExited) {
+            # The Python process starts the dedicated headless Chrome. Kill
+            # only this run's tree; never target ordinary Chrome by name.
+            & taskkill.exe /PID $Process.Id /T /F 2>$null | Out-Null
+            $Process.WaitForExit(15000) | Out-Null
+        }
+    } catch {
+        Write-RunLog "タイムアウト後の子プロセス終了中に例外を無視しました: $($_.Exception.Message)"
+    }
+}
 
 $windowGuardAvailable = $false
 try {
@@ -143,14 +174,42 @@ if (-not $mutex.WaitOne(0)) {
 }
 
 $exitCode = 1
+$pythonProcess = $null
 try {
-    & $pythonPath $scriptPath `
-        '--once' `
-        '--after-date' $MinimumCreatedDate `
-        '--workers' $Workers `
-        '--log-file' $logPath
-    $exitCode = $LASTEXITCODE
+    $pythonProcess = Start-Process `
+        -FilePath $pythonPath `
+        -ArgumentList @(
+            $scriptPath,
+            '--once',
+            '--after-date', $MinimumCreatedDate,
+            '--workers', $Workers,
+            '--log-file', $logPath
+        ) `
+        -WorkingDirectory $projectRoot `
+        -WindowStyle Hidden `
+        -PassThru
+
+    $deadline = [DateTime]::UtcNow.AddMinutes($MaxRuntimeMinutes)
+    while ($true) {
+        if ($pythonProcess.WaitForExit(1000)) {
+            $exitCode = $pythonProcess.ExitCode
+            break
+        }
+
+        if ([DateTime]::UtcNow -ge $deadline) {
+            Write-RunLog "1回の実行が${MaxRuntimeMinutes}分を超えたため、詰まりと判断して専用プロセスを終了します。PID=$($pythonProcess.Id)"
+            Stop-ChildProcessTree $pythonProcess
+            $exitCode = 124
+            break
+        }
+    }
 } finally {
+    if ($null -ne $pythonProcess) {
+        $pythonProcess.Refresh()
+        if (-not $pythonProcess.HasExited) {
+            Stop-ChildProcessTree $pythonProcess
+        }
+    }
     $mutex.ReleaseMutex()
     $mutex.Dispose()
 }
