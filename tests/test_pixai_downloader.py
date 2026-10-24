@@ -2,6 +2,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 from pathlib import Path
 
@@ -22,10 +23,141 @@ from pixai_downloader import (
     PixAIWebSession,
     register_local_image_names,
     _terminate_process_tree,
+    _history_scan_plan,
+    PixAIError,
+    AuthenticationRequired,
+    main,
+    save_state,
+    load_state,
 )
 
 
 class PixAIDownloaderTests(unittest.TestCase):
+    @staticmethod
+    def rest_task(task_id="new", created_at="2026-10-24T00:00:00Z"):
+        return {"id": task_id, "status": "completed", "createdAt": created_at,
+                "batchSize": 4, "outputs": {"mediaIds": ["m0", None, "m2", "m3"]},
+                "parameters": {"prompts": "expanded", "extra": {"naturalPrompts": "original"}}}
+
+    def test_rest_images_preserve_indexes_and_original_prompt(self):
+        images = extract_images({"data": [self.rest_task()]}, {"new": "stale cached prompt"})
+        self.assertEqual([i.index for i in images], [1, 3, 4])
+        self.assertEqual([i.original_prompt for i in images], ["original"] * 3)
+        self.assertEqual(_filename_base(images[1]), "from-PixAI-new-2")
+        self.assertEqual(images[0].batch_size, 4)
+
+    def test_legacy_deleted_image_does_not_renumber_remaining_files(self):
+        node = self.rest_task()
+        node["outputs"] = {"batch": [{"mediaId": "m0", "deletedAt": "removed"}, {"mediaId": "m1"}]}
+        images = extract_images({"data": {"me": {"tasks": {"edges": [{"node": node}]}}}})
+        self.assertEqual([i.index for i in images], [2])
+
+    def test_auth_capture_does_not_require_a_history_request(self):
+        session = PixAIWebSession(Path("profile"), headless=True)
+        session._capture_task_request(Mock(
+            url="https://api.pixai.art/graphql?operationName=getMyPreferences",
+            headers={"authorization": "test-only", "x-browser-id": "browser"}))
+        self.assertEqual(session.authorization, "test-only")
+        self.assertIsNone(session._task_query_url)
+        session._capture_task_request(Mock(url="https://other.example/graphql", headers={"authorization": "wrong"}))
+        self.assertEqual(session.authorization, "test-only")
+
+    def test_rest_pagination_reads_beyond_first_thirty(self):
+        session = PixAIWebSession(Path("profile"), headless=True)
+        with patch.object(session, "_fetch_task_page", side_effect=[
+            {"data": [self.rest_task("one")], "pageInfo": {"hasNextPage": True, "endCursor": "one"}},
+            {"data": [self.rest_task("two", "2026-08-06T00:00:00Z")],
+             "pageInfo": {"hasNextPage": True, "endCursor": "two"}},
+        ]) as fetch:
+            payload = session.fetch_tasks("2026-08-08")
+        self.assertEqual([t["id"] for t in payload["data"]], ["one", "two"])
+        self.assertEqual([c.args[0] for c in fetch.call_args_list], [None, "one"])
+
+    def test_repeated_history_page_is_an_error(self):
+        session = PixAIWebSession(Path("profile"), headless=True)
+        page = {"data": [self.rest_task()], "pageInfo": {"hasNextPage": True, "endCursor": "same"}}
+        with patch.object(session, "_fetch_task_page", return_value=page):
+            with self.assertRaises(PixAIError):
+                session.fetch_tasks()
+
+    def test_rest_response_changes_and_forbidden_are_not_login_errors(self):
+        session = PixAIWebSession(Path("profile"), headless=True)
+        session._authorization = "test-only"
+        session.page = Mock()
+        for response in [
+            {"status": 200, "body": {"unexpected": []}},
+            {"status": 403, "body": {}},
+            {"status": 200, "body": {"data": [], "pageInfo": {}}},
+            {"status": 200, "body": {"data": [{"id": "bad"}], "pageInfo": {"hasNextPage": False}}},
+        ]:
+            session.page.evaluate.return_value = response
+            with self.assertRaises(PixAIError) as error:
+                session._fetch_task_page(None)
+            self.assertNotIsInstance(error.exception, AuthenticationRequired)
+
+    def test_rest_network_error_retries_and_401_refreshes(self):
+        session = PixAIWebSession(Path("profile"), headless=True)
+        session._authorization = "test-only"
+        session.page = Mock()
+        session.page.evaluate.side_effect = [
+            {"status": 503}, {"status": 401},
+            {"status": 200, "body": {"data": [], "pageInfo": {"hasNextPage": False}}},
+        ]
+        with patch.object(session, "_navigate_and_capture") as refresh:
+            self.assertEqual(session._fetch_task_page(None)["data"], [])
+        refresh.assert_called_once()
+        self.assertEqual(session.page.evaluate.call_count, 3)
+
+    def test_incremental_scan_and_daily_full_reconciliation(self):
+        now = datetime(2026, 10, 24, 10, tzinfo=timezone.utc)
+        self.assertEqual(_history_scan_plan({}, "2026-08-07", now), ("2026-08-08", True))
+        sync = {"rest_history_sync": {"after_date": "2026-08-07",
+                "checked_at": (now - timedelta(minutes=10)).isoformat(),
+                "full_scan_at": (now - timedelta(hours=1)).isoformat()}}
+        self.assertEqual(_history_scan_plan(sync, "2026-08-07", now), ("2026-10-23", False))
+        self.assertEqual(_history_scan_plan(sync, "2026-08-01", now), ("2026-08-02", True))
+        sync["rest_history_sync"]["full_scan_at"] = (now - timedelta(days=1)).isoformat()
+        self.assertEqual(_history_scan_plan(sync, "2026-08-07", now), ("2026-08-08", True))
+
+    def test_failed_download_does_not_advance_history_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            sync = {"after_date": "2026-08-07", "checked_at": "2026-10-10T00:00:00+09:00",
+                    "full_scan_at": "2026-10-10T00:00:00+09:00"}
+            save_state(state_path, {"rest_history_sync": sync})
+            with patch("pixai_downloader.PixAIWebSession") as session_class, patch(
+                "pixai_downloader._download_pending", side_effect=PixAIError("download failed")
+            ):
+                session_class.return_value.__enter__.return_value.fetch_tasks.return_value = {
+                    "data": [self.rest_task()]}
+                code = main(["--once", "--after-date", "2026-08-07", "--state", str(state_path),
+                             "--output", directory])
+            self.assertEqual(code, 1)
+            self.assertEqual(load_state(state_path)["rest_history_sync"], sync)
+
+    def test_download_failures_are_not_reported_as_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            images = extract_images({"data": [self.rest_task()]})
+            state = {"handled_task_masks": {}}
+            with patch("pixai_downloader.download_image", side_effect=OSError("network")):
+                with self.assertRaises(PixAIError):
+                    _download_pending(images, state, Path(directory), Path(directory) / "state.json", None, 1)
+            self.assertFalse(state["handled_task_masks"])
+
+    def test_existing_image_index_reuses_images_but_not_prompt_sidecars(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / "from-PixAI-new-0.webp").write_bytes(b"image")
+            (output / "old-media-m2.png").write_bytes(b"image")
+            (output / "old-media-m3.webp.prompt.txt").write_bytes(b"prompt only")
+            state = {"handled_task_masks": {}}
+            images = extract_images({"data": [self.rest_task()]})
+            with patch("pixai_downloader.download_image", return_value=output / "downloaded.webp") as download:
+                result = _download_pending(images, state, output, output / "state.json", None, 1)
+            self.assertEqual(result, (1, 2))
+            self.assertEqual(download.call_args.args[0].media_id, "m3")
+            self.assertEqual(state["handled_task_masks"]["new"], 13)
+
     def test_extracts_all_images_from_batch(self):
         payload = {
             "data": {

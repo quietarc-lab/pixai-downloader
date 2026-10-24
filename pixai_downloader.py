@@ -17,11 +17,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 
 SITE_URL = "https://pixai.art/ja/generator/image"
+TASKS_URL = "https://api.pixai.art/v2/user/me/tasks"
 MEDIA_URL_TEMPLATE = "https://api.pixai.art/v1/media/{media_id}/image"
 TASK_DETAIL_QUERY = (
     "query getTaskById($id: ID!) "
@@ -219,9 +220,11 @@ def extension_from_content_type(content_type: str | None) -> str:
 
 
 def _task_edges(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """Support the current ``data.me.tasks`` shape and a fallback shape."""
+    """Accept the REST task array and legacy GraphQL responses."""
 
     data = payload.get("data") or {}
+    if isinstance(data, list):
+        return [{"node": node} for node in data if isinstance(node, dict)]
     me = data.get("me") or {}
     tasks = me.get("tasks") or data.get("listMyTasksTyped") or {}
     edges = tasks.get("edges") if isinstance(tasks, dict) else None
@@ -306,29 +309,38 @@ def extract_images(
         task_id = str(node.get("id") or "unknown-task")
         outputs = node.get("outputs") or {}
         batch = outputs.get("batch") if isinstance(outputs, dict) else None
-        media_ids: list[str] = []
+        media_ids: list[tuple[int, str]] = []
 
-        if isinstance(batch, list):
-            for item in batch:
+        if isinstance(outputs, dict) and isinstance(outputs.get("mediaIds"), list):
+            media_ids = [
+                (index, str(media_id))
+                for index, media_id in enumerate(outputs["mediaIds"], start=1)
+                if media_id is not None and str(media_id)
+            ]
+        elif isinstance(batch, list):
+            for index, item in enumerate(batch, start=1):
                 if (
                     isinstance(item, dict)
                     and item.get("mediaId") is not None
                     and not item.get("deletedAt")
                 ):
-                    media_ids.append(str(item["mediaId"]))
+                    media_ids.append((index, str(item["mediaId"])))
 
         # Some task types do not expose outputs.batch. The task-level mediaId
         # is the safe fallback for those tasks.
         if not media_ids and node.get("mediaId") is not None:
-            media_ids.append(str(node["mediaId"]))
+            media_ids.append((1, str(node["mediaId"])))
 
-        batch_size = node.get("typedParameters", {}).get("batchSize")
+        batch_size = (node.get("typedParameters") or {}).get("batchSize", node.get("batchSize"))
         try:
             batch_size = int(batch_size) if batch_size is not None else None
         except (TypeError, ValueError):
             batch_size = None
 
-        for index, media_id in enumerate(media_ids, start=1):
+        inline_prompt = _original_prompt_from_parameters(node.get("parameters"))
+        if not inline_prompt and isinstance(node.get("prompts"), str):
+            inline_prompt = node["prompts"] or None
+        for index, media_id in media_ids:
             if media_id in seen:
                 continue
             seen.add(media_id)
@@ -339,7 +351,7 @@ def extract_images(
                     index=index,
                     created_at=node.get("createdAt"),
                     batch_size=batch_size,
-                    original_prompt=(prompts_by_task_id or {}).get(task_id),
+                    original_prompt=inline_prompt or (prompts_by_task_id or {}).get(task_id),
                 )
             )
 
@@ -348,6 +360,28 @@ def extract_images(
 
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _history_scan_plan(
+    state: dict[str, Any], after_date: str | None, now: datetime
+) -> tuple[str | None, bool]:
+    """Catch up fully first, then scan overlapping recent days and reconcile daily."""
+    minimum = (
+        (datetime.fromisoformat(after_date) + timedelta(days=1)).date().isoformat()
+        if after_date else None
+    )
+    sync = state.get("rest_history_sync") or {}
+    if not isinstance(sync, dict) or sync.get("after_date") != after_date:
+        return minimum, True
+    try:
+        checked = datetime.fromisoformat(sync["checked_at"])
+        full = datetime.fromisoformat(sync["full_scan_at"])
+        if not (timedelta(0) <= now - full < timedelta(hours=24)) or checked > now:
+            return minimum, True
+    except (KeyError, TypeError, ValueError):
+        return minimum, True
+    recent = (checked.astimezone(JST) - timedelta(days=1)).date().isoformat()
+    return max(minimum, recent) if minimum else recent, False
 
 
 def _normalize_task_masks(value: Any) -> dict[str, int]:
@@ -371,10 +405,16 @@ def _mark_task_index_handled(state: dict[str, Any], task_id: str, index: int) ->
     if index < 0:
         return False
 
-    masks = _normalize_task_masks(state.get("handled_task_masks"))
+    masks = state.get("handled_task_masks")
+    if not isinstance(masks, dict):
+        masks = {}
+        state["handled_task_masks"] = masks
     task_key = str(task_id)
     bit = 1 << index
-    previous = masks.get(task_key, 0)
+    try:
+        previous = max(0, int(masks.get(task_key, 0)))
+    except (TypeError, ValueError):
+        previous = 0
     if previous & bit:
         state["handled_task_masks"] = masks
         return False
@@ -387,9 +427,14 @@ def _mark_task_index_handled(state: dict[str, Any], task_id: str, index: int) ->
 def _is_task_index_handled(state: dict[str, Any], task_id: str, index: int) -> bool:
     if index < 0:
         return False
-    masks = _normalize_task_masks(state.get("handled_task_masks"))
-    state["handled_task_masks"] = masks
-    return bool(masks.get(str(task_id), 0) & (1 << index))
+    masks = state.get("handled_task_masks")
+    if not isinstance(masks, dict):
+        return False
+    try:
+        mask = int(masks.get(str(task_id), 0))
+    except (TypeError, ValueError):
+        return False
+    return mask > 0 and bool(mask & (1 << index))
 
 
 def load_state(path: Path) -> dict[str, Any]:
@@ -457,9 +502,15 @@ def _filename_base(image: ImageToDownload) -> str:
     return f"from-PixAI-{image.task_id}-{image.index - 1}"
 
 
-def _existing_image_file(output_dir: Path, image: ImageToDownload) -> Path | None:
+def _existing_image_file(
+    output_dir: Path, image: ImageToDownload,
+    file_index: tuple[dict[str, Path], dict[str, Path]] | None = None,
+) -> Path | None:
     """Find an existing image by media ID or by the legacy task/index name."""
 
+    if file_index is not None:
+        by_stem, by_media = file_index
+        return by_media.get(image.media_id) or by_stem.get(_filename_base(image))
     existing = _existing_media_file(output_dir, image.media_id)
     if existing:
         return existing
@@ -706,8 +757,18 @@ class PixAIWebSession:
 
     def _capture_task_request(self, request: Any) -> None:
         try:
+            parsed = urlparse(request.url)
+            if self._closing or parsed.scheme != "https" or parsed.netloc != "api.pixai.art":
+                return
+            # Authentication is independent of the history UI/API. The new
+            # generator only loads REST history after its drawer is opened.
+            headers = request.headers
+            authorization = headers.get("authorization")
+            if authorization:
+                self._authorization = authorization
+                self._browser_id = headers.get("x-browser-id") or self._browser_id
             operation_name = _task_list_operation_name(request.url)
-            if self._closing or operation_name is None:
+            if operation_name is None:
                 return
 
             candidate_uses_cursor = _task_request_uses_cursor(request.url)
@@ -730,11 +791,6 @@ class PixAIWebSession:
 
             self._task_query_url = request.url
             self._task_operation_name = operation_name
-            # request.headers already contains the auth headers we need and
-            # avoids an async CDP call during connection shutdown.
-            headers = request.headers
-            self._authorization = headers.get("authorization") or headers.get("Authorization")
-            self._browser_id = headers.get("x-browser-id") or headers.get("X-Browser-Id")
         except BaseException:
             # CDP can still deliver a request event while the connection is
             # being stopped. Do not let a cancelled Playwright callback leak
@@ -831,26 +887,25 @@ class PixAIWebSession:
         self._task_operation_name = None
         self._authorization = None
         self._browser_id = None
-        try:
-            self.page.goto(SITE_URL, wait_until="domcontentloaded", timeout=self.timeout_ms)
-        except Exception as exc:
-            raise PixAIError(f"PixAIを開けませんでした: {exc}") from exc
-        self.page.wait_for_timeout(2500)
-
-        # A cached page can skip the first request; reload once to force the
-        # current auth headers and the current task-list query to be observed.
-        if not self._task_query_url or not self._authorization:
+        for attempt in range(2):
             try:
-                self.page.reload(wait_until="domcontentloaded", timeout=self.timeout_ms)
+                if attempt == 0:
+                    self.page.goto(SITE_URL, wait_until="domcontentloaded", timeout=self.timeout_ms)
+                else:
+                    self.page.reload(wait_until="domcontentloaded", timeout=self.timeout_ms)
             except Exception as exc:
-                raise PixAIError(f"PixAIのセッションを更新できませんでした: {exc}") from exc
-            self.page.wait_for_timeout(2500)
-
-        if not self._task_query_url or not self._authorization:
-            raise AuthenticationRequired(
-                "PixAIのログインセッションを取得できませんでした。"
-                "先に `python pixai_downloader.py --login` を実行してください。"
-            )
+                raise PixAIError("PixAI画面の読み込みに失敗しました。") from exc
+            deadline = time.monotonic() + self.timeout_ms / 1000
+            while time.monotonic() < deadline:
+                if self._authorization:
+                    return
+                self.page.wait_for_timeout(200)
+        # Missing requests do not establish an expired login. Only an actual
+        # unauthorized response below can make that determination.
+        raise PixAIError(
+            "PixAIの認証付き通信を検出できませんでした。"
+            "ログイン状態、画面変更、接続状況の確認が必要です。"
+        )
 
     def login_interactively(self) -> None:
         self._task_query_url = None
@@ -875,74 +930,107 @@ class PixAIWebSession:
         self._navigate_and_capture()
         LOGGER.info("PixAIのログインセッションを確認しました。")
 
-    def fetch_tasks(self) -> dict[str, Any]:
-        for attempt in range(2):
-            if not self._task_query_url or not self._authorization:
+    def _fetch_task_page(self, cursor: str | None) -> dict[str, Any]:
+        params = {"first": "30", "withParameters": "true"}
+        if cursor:
+            params["after"] = cursor
+        refreshed = False
+        for attempt in range(3):
+            if not self._authorization:
                 self._navigate_and_capture()
-
             try:
                 result = self.page.evaluate(
                     """
-                    async ({url, operationName, authorization, browserId}) => {
+                    async ({url, authorization, browserId, timeout}) => {
                       const headers = {
                         "accept": "application/json",
-                        "authorization": authorization,
-                        "content-type": "application/json",
-                        "x-apollo-operation-name": operationName
+                        "authorization": authorization
                       };
                       if (browserId) headers["x-browser-id"] = browserId;
-                      const response = await fetch(url, {
-                        method: "GET",
-                        credentials: "include",
-                        headers
-                      });
-                      const text = await response.text();
-                      let body;
+                      const controller = new AbortController();
+                      const timer = setTimeout(() => controller.abort(), timeout);
                       try {
-                        body = JSON.parse(text);
-                      } catch {
-                        body = {raw: text.slice(0, 300)};
+                        const response = await fetch(url, {
+                          method: "GET", credentials: "include", headers,
+                          signal: controller.signal
+                        });
+                        const text = await response.text();
+                        let body = null;
+                        try { body = JSON.parse(text); } catch {}
+                        return {status: response.status, body};
+                      } catch (error) {
+                        return {status: 0, error: error.name};
+                      } finally {
+                        clearTimeout(timer);
                       }
-                      return {status: response.status, body};
                     }
                     """,
                     {
-                        "url": self._task_query_url,
-                        "operationName": self._task_operation_name or "listMyTasksTyped",
+                        "url": TASKS_URL + "?" + urlencode(params),
                         "authorization": self._authorization,
                         "browserId": self._browser_id,
+                        "timeout": self.timeout_ms,
                     },
                 )
             except Exception as exc:
-                raise PixAIError(f"PixAIの履歴取得に失敗しました: {exc}") from exc
-
-            if result.get("status") in (401, 403):
-                if attempt == 0:
+                raise PixAIError("PixAIの履歴取得中にブラウザとの接続が切れました。") from exc
+            status = result.get("status")
+            if status == 401:
+                if not refreshed and attempt < 2:
+                    refreshed = True
                     self._navigate_and_capture()
                     continue
                 raise AuthenticationRequired(
-                    "PixAIのログインセッションが期限切れです。`--login` を再実行してください。"
+                    "PixAIがHTTP 401（認証失敗）を返しました。`--login` で再ログインしてください。"
                 )
-
-            body = result.get("body") or {}
-            if result.get("status") != 200:
-                details = body.get("errors") if isinstance(body, dict) else None
-                if isinstance(details, list):
-                    detail_text = "; ".join(
-                        str(error.get("message", "GraphQL error"))
-                        for error in details
-                        if isinstance(error, dict)
-                    )
-                else:
-                    detail_text = str(body.get("raw", ""))[:200] if isinstance(body, dict) else ""
-                suffix = f" ({detail_text})" if detail_text else ""
-                raise PixAIError(f"PixAI APIがHTTP {result.get('status')}を返しました。{suffix}")
-            if body.get("errors"):
-                messages = [str(error.get("message", "GraphQL error")) for error in body["errors"]]
-                raise PixAIError("PixAI APIエラー: " + "; ".join(messages))
+            if status in (0, 429, 500, 502, 503, 504) and attempt < 2:
+                LOGGER.warning("履歴APIの一時エラー（HTTP=%s）。自動再試行します。", status)
+                self.page.wait_for_timeout(1000 * 2 ** attempt)
+                continue
+            if status != 200:
+                raise PixAIError(f"PixAI履歴APIの取得失敗（HTTP={status}）。次の周期で再試行します。")
+            body = result.get("body")
+            if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+                raise PixAIError("PixAI履歴APIの応答形式が変わりました（data配列がありません）。")
+            page_info = body.get("pageInfo")
+            if not isinstance(page_info, dict) or not isinstance(page_info.get("hasNextPage"), bool):
+                raise PixAIError("PixAI履歴APIのページ情報が変わりました。")
+            for task in body["data"]:
+                if (not isinstance(task, dict) or not task.get("id")
+                        or not isinstance(task.get("status"), str)
+                        or created_date_in_jst(task.get("createdAt")) is None):
+                    raise PixAIError("PixAI履歴APIのタスク形式が変わりました。")
+                if task["status"].lower() == "completed":
+                    outputs = task.get("outputs")
+                    if not isinstance(outputs, dict) or not isinstance(outputs.get("mediaIds"), list):
+                        raise PixAIError("PixAI履歴APIの画像ID形式が変わりました。")
             return body
+        raise PixAIError("PixAI履歴APIを取得できませんでした。")
 
-        raise AuthenticationRequired("PixAIのログインセッションを確認できませんでした。")
+    def fetch_tasks(self, minimum_date: str | None = None) -> dict[str, Any]:
+        """Read all pages through the requested JST date, not just the newest 30."""
+        tasks: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        seen_cursors: set[str] = set()
+        cursor = None
+        for page_number in range(1, 1001):
+            body = self._fetch_task_page(cursor)
+            page_tasks = body["data"]
+            new_tasks = [t for t in page_tasks if str(t["id"]) not in seen_ids]
+            tasks.extend(new_tasks)
+            seen_ids.update(str(t["id"]) for t in new_tasks)
+            LOGGER.info("履歴API %dページ目: %d件（累計%d件）。", page_number, len(page_tasks), len(tasks))
+            if not body["pageInfo"]["hasNextPage"]:
+                return {"data": tasks}
+            if minimum_date and page_tasks and all(
+                created_date_in_jst(t["createdAt"]) < minimum_date for t in page_tasks
+            ):
+                return {"data": tasks}
+            cursor = body["pageInfo"].get("endCursor")
+            if not new_tasks or not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                raise PixAIError("履歴APIのページ送りが進まないため終了しました。次の周期で再試行します。")
+            seen_cursors.add(cursor)
+        raise PixAIError("履歴APIのページ上限に達しました。同期完了にはしていません。")
 
     def fetch_task_prompts(self, task_ids: Iterable[str]) -> dict[str, str]:
         """Fetch original prompts for task IDs not present in the task summary."""
@@ -967,6 +1055,7 @@ class PixAIWebSession:
                           const response = await fetch("https://api.pixai.art/graphql", {
                             method: "POST",
                             credentials: "include",
+                            signal: AbortSignal.timeout(30000),
                             headers: {
                               "accept": "application/json",
                               "content-type": "application/json",
@@ -1055,6 +1144,7 @@ def _download_pending(
 ) -> tuple[int, int]:
     legacy_downloaded = {str(media_id) for media_id in state.get("downloaded_media_ids", [])}
     pending: list[ImageToDownload] = []
+    file_index: tuple[dict[str, Path], dict[str, Path]] | None = None
     recovered = 0
     state_changed = False
 
@@ -1070,7 +1160,26 @@ def _download_pending(
             # This also intentionally skips files that the user deleted.
             continue
 
-        existing = _existing_image_file(output_dir, image)
+        if file_index is None:
+            # At most one directory scan, even during a large catch-up. Build
+            # it lazily so ordinary all-handled polls do no extra file I/O.
+            by_stem: dict[str, Path] = {}
+            by_media: dict[str, Path] = {}
+            if output_dir.is_dir():
+                for candidate in output_dir.iterdir():
+                    try:
+                        if (not candidate.is_file() or candidate.suffix.lower() not in {
+                            ".webp", ".png", ".jpg", ".jpeg", ".jfif", ".gif", ".avif", ".bin"
+                        } or candidate.stat().st_size <= 0):
+                            continue
+                    except OSError:
+                        continue
+                    by_stem[candidate.stem] = candidate
+                    match = re.search(r"media-([^.]+)\.", candidate.name)
+                    if match:
+                        by_media[match.group(1)] = candidate
+            file_index = by_stem, by_media
+        existing = _existing_image_file(output_dir, image, file_index)
         if existing:
             _mark_task_index_handled(state, image.task_id, image.index - 1)
             recovered += 1
@@ -1088,6 +1197,7 @@ def _download_pending(
 
     LOGGER.info("新規画像 %d枚を%d並列で取得します。", len(pending), min(workers, len(pending)))
     success = 0
+    failed = 0
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {
             executor.submit(download_image, image, output_dir, authorization): image
@@ -1099,6 +1209,7 @@ def _download_pending(
                 path = future.result()
             except Exception as exc:
                 LOGGER.error("取得失敗 media_id=%s: %s", image.media_id, exc)
+                failed += 1
                 continue
             _mark_task_index_handled(state, image.task_id, image.index - 1)
             success += 1
@@ -1106,6 +1217,8 @@ def _download_pending(
             save_state(state_path, state)
             LOGGER.info("保存: %s", path)
 
+    if failed:
+        raise PixAIError(f"画像{failed}枚の取得が未完了です。保存済み分を保持し、次の周期で再試行します。")
     return success, recovered
 
 
@@ -1223,7 +1336,17 @@ def main(argv: list[str] | None = None) -> int:
             cdp_port=args.cdp_port,
         ) as session:
             while True:
-                payload = session.fetch_tasks()
+                scan_started = datetime.now(JST)
+                minimum_date, full_scan = _history_scan_plan(state, args.after_date, scan_started)
+                if args.today:
+                    minimum_date = scan_started.date().isoformat()
+                    full_scan = False
+                LOGGER.info(
+                    "履歴確認: %s（%s以降）。",
+                    "全対象の再照合" if full_scan else "最近の履歴",
+                    minimum_date or "最初の生成日",
+                )
+                payload = session.fetch_tasks(minimum_date=minimum_date)
                 prompt_cache = state.setdefault("prompt_by_task_id", {})
                 skip_current_history = args.from_now and first_poll and not state.get("initialized")
                 eligible_task_ids = None
@@ -1245,6 +1368,18 @@ def main(argv: list[str] | None = None) -> int:
                     )
 
                 if not skip_current_history:
+                    # REST includes parameters, including the original natural
+                    # prompt, so no per-task GraphQL request is usually needed.
+                    for edge in _task_edges(payload):
+                        node = edge.get("node") or {}
+                        task_id = str(node.get("id"))
+                        if eligible_task_ids is not None and task_id not in eligible_task_ids:
+                            continue
+                        if isinstance(node.get("parameters"), dict) or isinstance(node.get("prompts"), str):
+                            prompt_cache[task_id] = (
+                                _original_prompt_from_parameters(node.get("parameters"))
+                                or (node.get("prompts") if isinstance(node.get("prompts"), str) else "")
+                            )
                     missing_prompt_task_ids = [
                         task_id
                         for task_id in completed_task_ids(payload)
@@ -1276,10 +1411,18 @@ def main(argv: list[str] | None = None) -> int:
                         session.authorization,
                         args.workers,
                     )
-                    if success or recovered:
-                        LOGGER.info("今回の処理: 新規保存%d枚、既存再利用%d枚。", success, recovered)
+                    LOGGER.info("今回の処理: 新規保存%d枚、既存再利用%d枚。", success, recovered)
 
                 state["initialized"] = True
+                if not args.today:
+                    previous_sync = state.get("rest_history_sync") or {}
+                    state["rest_history_sync"] = {
+                        "after_date": args.after_date,
+                        "checked_at": scan_started.isoformat(),
+                        "full_scan_at": (
+                            scan_started.isoformat() if full_scan else previous_sync["full_scan_at"]
+                        ),
+                    }
                 save_state(args.state, state)
                 first_poll = False
 
