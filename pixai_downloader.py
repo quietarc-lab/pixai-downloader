@@ -14,11 +14,12 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
 
 SITE_URL = "https://pixai.art/ja/generator/image"
@@ -665,11 +666,34 @@ def write_prompt_sidecar(path: Path, prompt: str) -> Path:
     return sidecar
 
 
+def _download_cookie_jar(cookies: Iterable[dict[str, Any]]) -> CookieJar:
+    """Keep browser cookie domain/path/HTTPS rules for media requests and redirects."""
+    jar = CookieJar()
+    for cookie in cookies:
+        domain = cookie.get("domain", "")
+        if domain not in {"api.pixai.art", ".api.pixai.art", ".pixai.art"}:
+            continue
+        expires = cookie.get("expires", -1)
+        expires = int(expires) if isinstance(expires, (int, float)) and expires > 0 else None
+        jar.set_cookie(Cookie(
+            version=0, name=cookie["name"], value=cookie["value"],
+            port=None, port_specified=False, domain=domain,
+            domain_specified=domain.startswith("."), domain_initial_dot=domain.startswith("."),
+            path=cookie.get("path", "/"), path_specified=True,
+            secure=bool(cookie.get("secure", False)), expires=expires,
+            discard=expires is None, comment=None, comment_url=None,
+            rest={"HttpOnly": None} if cookie.get("httpOnly") else {},
+        ))
+    return jar
+
+
 def download_image(
     image: ImageToDownload,
     output_dir: Path,
     authorization: str | None,
     retries: int = 3,
+    *,
+    cookies: Iterable[dict[str, Any]] | None = None,
 ) -> Path:
     """Download one original media file and atomically move it into place."""
 
@@ -680,13 +704,18 @@ def download_image(
         headers["Authorization"] = authorization
 
     url = MEDIA_URL_TEMPLATE.format(media_id=image.media_id)
+    # A separate jar/opener per worker avoids shared mutable cookie state.
+    open_request = (
+        build_opener(HTTPCookieProcessor(_download_cookie_jar(cookies))).open
+        if cookies else urlopen
+    )
     last_error: Exception | None = None
 
     for attempt in range(1, retries + 1):
         temp_path: Path | None = None
         try:
             request = Request(url, headers=headers, method="GET")
-            with urlopen(request, timeout=120) as response:
+            with open_request(request, timeout=120) as response:
                 extension = extension_from_content_type(response.headers.get("Content-Type"))
                 final_path = output_dir / f"{base}{extension}"
                 temp_path = output_dir / f".{base}.part"
@@ -747,13 +776,34 @@ class PixAIWebSession:
         self._task_query_url: str | None = None
         self._task_operation_name: str | None = None
         self._authorization: str | None = None
+        self._cookie_authenticated = False
         self._browser_id: str | None = None
         self._owned_chrome_process: Any = None
         self._closing = False
 
     @property
     def authorization(self) -> str | None:
-        return self._authorization
+        return None if self._cookie_authenticated else self._authorization
+
+    @property
+    def download_cookies(self) -> list[dict[str, Any]]:
+        if self._context is None:
+            return []
+        return self._context.cookies("https://api.pixai.art/v1/media/")
+
+    def _capture_session_response(self, response: Any) -> None:
+        """Recognize cookie authentication without requiring an Authorization header."""
+        try:
+            parsed = urlparse(response.url)
+            if (self._closing or parsed.scheme != "https" or parsed.netloc != "api.pixai.art"
+                    or parsed.path != "/v2/user/me"):
+                return
+            if (response.status == 200
+                    and "application/json" in response.headers.get("content-type", "")
+                    and not response.request.headers.get("authorization")):
+                self._cookie_authenticated = True
+        except Exception:
+            return
 
     def _capture_task_request(self, request: Any) -> None:
         try:
@@ -804,6 +854,7 @@ class PixAIWebSession:
         if self.page is not None:
             try:
                 self.page.remove_listener("request", self._capture_task_request)
+                self.page.remove_listener("response", self._capture_session_response)
             except BaseException:
                 pass
 
@@ -873,6 +924,7 @@ class PixAIWebSession:
             self.page = pixai_pages[0] if pixai_pages else self._context.new_page()
             self.page.set_default_timeout(self.timeout_ms)
             self.page.on("request", self._capture_task_request)
+            self.page.on("response", self._capture_session_response)
             return self
         except BaseException:
             # __exit__ is not called when __enter__ itself fails.
@@ -886,6 +938,7 @@ class PixAIWebSession:
         self._task_query_url = None
         self._task_operation_name = None
         self._authorization = None
+        self._cookie_authenticated = False
         self._browser_id = None
         for attempt in range(2):
             try:
@@ -897,13 +950,13 @@ class PixAIWebSession:
                 raise PixAIError("PixAI画面の読み込みに失敗しました。") from exc
             deadline = time.monotonic() + self.timeout_ms / 1000
             while time.monotonic() < deadline:
-                if self._authorization:
+                if self._authorization or self._cookie_authenticated:
                     return
                 self.page.wait_for_timeout(200)
         # Missing requests do not establish an expired login. Only an actual
         # unauthorized response below can make that determination.
         raise PixAIError(
-            "PixAIの認証付き通信を検出できませんでした。"
+            "PixAIの認証付き通信（Cookieまたはヘッダー）を検出できませんでした。"
             "ログイン状態、画面変更、接続状況の確認が必要です。"
         )
 
@@ -936,16 +989,16 @@ class PixAIWebSession:
             params["after"] = cursor
         refreshed = False
         for attempt in range(3):
-            if not self._authorization:
+            if not self._authorization and not self._cookie_authenticated:
                 self._navigate_and_capture()
             try:
                 result = self.page.evaluate(
                     """
                     async ({url, authorization, browserId, timeout}) => {
                       const headers = {
-                        "accept": "application/json",
-                        "authorization": authorization
+                        "accept": "application/json"
                       };
+                      if (authorization) headers["authorization"] = authorization;
                       if (browserId) headers["x-browser-id"] = browserId;
                       const controller = new AbortController();
                       const timer = setTimeout(() => controller.abort(), timeout);
@@ -967,7 +1020,7 @@ class PixAIWebSession:
                     """,
                     {
                         "url": TASKS_URL + "?" + urlencode(params),
-                        "authorization": self._authorization,
+                        "authorization": self.authorization,
                         "browserId": self._browser_id,
                         "timeout": self.timeout_ms,
                     },
@@ -1040,7 +1093,7 @@ class PixAIWebSession:
             return {}
 
         for attempt in range(2):
-            if not self._authorization:
+            if not self._authorization and not self._cookie_authenticated:
                 self._navigate_and_capture()
 
             try:
@@ -1052,16 +1105,17 @@ class PixAIWebSession:
 
                       async function loadOne(id) {
                         try {
+                          const headers = {
+                            "accept": "application/json",
+                            "content-type": "application/json",
+                            "x-apollo-operation-name": "getTaskById"
+                          };
+                          if (authorization) headers["authorization"] = authorization;
                           const response = await fetch("https://api.pixai.art/graphql", {
                             method: "POST",
                             credentials: "include",
                             signal: AbortSignal.timeout(30000),
-                            headers: {
-                              "accept": "application/json",
-                              "content-type": "application/json",
-                              "x-apollo-operation-name": "getTaskById",
-                              "authorization": authorization
-                            },
+                            headers,
                             body: JSON.stringify({
                               query,
                               operationName: "getTaskById",
@@ -1098,7 +1152,7 @@ class PixAIWebSession:
                     {
                         "ids": ids,
                         "query": TASK_DETAIL_QUERY,
-                        "authorization": self._authorization,
+                        "authorization": self.authorization,
                     },
                 )
             except Exception as exc:
@@ -1141,6 +1195,7 @@ def _download_pending(
     state_path: Path,
     authorization: str | None,
     workers: int,
+    cookies: Iterable[dict[str, Any]] | None = None,
 ) -> tuple[int, int]:
     legacy_downloaded = {str(media_id) for media_id in state.get("downloaded_media_ids", [])}
     pending: list[ImageToDownload] = []
@@ -1200,7 +1255,7 @@ def _download_pending(
     failed = 0
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {
-            executor.submit(download_image, image, output_dir, authorization): image
+            executor.submit(download_image, image, output_dir, authorization, cookies=cookies): image
             for image in pending
         }
         for future in as_completed(futures):
@@ -1410,6 +1465,7 @@ def main(argv: list[str] | None = None) -> int:
                         args.state,
                         session.authorization,
                         args.workers,
+                        cookies=session.download_cookies,
                     )
                     LOGGER.info("今回の処理: 新規保存%d枚、既存再利用%d枚。", success, recovered)
 

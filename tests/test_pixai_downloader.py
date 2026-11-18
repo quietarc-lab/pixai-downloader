@@ -5,6 +5,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 from pathlib import Path
+from urllib.request import Request
 
 from pixai_downloader import (
     _download_pending,
@@ -29,10 +30,88 @@ from pixai_downloader import (
     main,
     save_state,
     load_state,
+    _download_cookie_jar,
+    download_image,
 )
 
 
 class PixAIDownloaderTests(unittest.TestCase):
+    def test_cookie_authenticated_session_does_not_require_bearer_header(self):
+        session = PixAIWebSession(Path("profile"), headless=True)
+        session._authorization = "obsolete-header"
+        session._capture_session_response(Mock(
+            url="https://api.pixai.art/v2/user/me", status=200,
+            headers={"content-type": "application/json"}, request=Mock(headers={})))
+        self.assertTrue(session._cookie_authenticated)
+        self.assertIsNone(session.authorization)
+        session.page = Mock()
+        session.page.evaluate.return_value = {
+            "status": 200, "body": {"data": [], "pageInfo": {"hasNextPage": False}}}
+        with patch.object(session, "_navigate_and_capture") as navigate:
+            self.assertEqual(session._fetch_task_page(None)["data"], [])
+        navigate.assert_not_called()
+        self.assertIsNone(session.page.evaluate.call_args.args[1]["authorization"])
+
+    def test_only_successful_private_api_response_establishes_cookie_auth(self):
+        for url, status, headers, request_headers in [
+            ("https://other.example/v2/user/me", 200, {"content-type": "application/json"}, {}),
+            ("https://api.pixai.art/config/constants", 200, {"content-type": "application/json"}, {}),
+            ("https://api.pixai.art/v2/user/me", 401, {"content-type": "application/json"}, {}),
+            ("https://api.pixai.art/v2/user/me", 200, {"content-type": "text/html"}, {}),
+            ("https://api.pixai.art/v2/user/me", 200, {"content-type": "application/json"}, {"authorization": "legacy"}),
+        ]:
+            session = PixAIWebSession(Path("profile"), headless=True)
+            session._capture_session_response(Mock(
+                url=url, status=status, headers=headers, request=Mock(headers=request_headers)))
+            self.assertFalse(session._cookie_authenticated)
+
+    def test_cookie_readiness_during_navigation_does_not_wait_for_header(self):
+        session = PixAIWebSession(Path("profile"), headless=True)
+        session.page = Mock()
+        session.page.goto.side_effect = lambda *a, **k: session._capture_session_response(Mock(
+            url="https://api.pixai.art/v2/user/me", status=200,
+            headers={"content-type": "application/json"}, request=Mock(headers={})))
+        session._navigate_and_capture()
+        session.page.wait_for_timeout.assert_not_called()
+        self.assertTrue(session._cookie_authenticated)
+
+    def test_download_cookie_scope_respects_domain_path_and_https(self):
+        jar = _download_cookie_jar([
+            {"name": "session", "value": "test-only", "domain": ".pixai.art", "path": "/", "secure": True},
+            {"name": "api", "value": "api-only", "domain": "api.pixai.art", "path": "/v1/media/", "secure": True},
+            {"name": "refresh", "value": "not-for-media", "domain": "api.pixai.art", "path": "/v2/auth/", "secure": True},
+            {"name": "unrelated", "value": "excluded", "domain": ".example.com", "path": "/"},
+        ])
+        image = Request("https://api.pixai.art/v1/media/id/image")
+        jar.add_cookie_header(image)
+        self.assertIn("session=test-only", image.get_header("Cookie"))
+        self.assertIn("api=api-only", image.get_header("Cookie"))
+        self.assertNotIn("refresh", image.get_header("Cookie"))
+        for url in ["https://elsewhere.example/image", "http://api.pixai.art/v1/media/id/image"]:
+            request = Request(url)
+            jar.add_cookie_header(request)
+            self.assertIsNone(request.get_header("Cookie"))
+
+    def test_cookie_image_download_keeps_atomic_save_and_xmp(self):
+        original = b"RIFF" + struct.pack("<I", 4) + b"WEBP"
+        response = Mock()
+        response.headers = {"Content-Type": "image/webp"}
+        response.read.side_effect = [original, b""]
+        opener = Mock()
+        opener.open.return_value.__enter__ = Mock(return_value=response)
+        opener.open.return_value.__exit__ = Mock(return_value=False)
+        image = ImageToDownload("task", "media", 1, None, 1, "original prompt")
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "pixai_downloader.build_opener", return_value=opener
+        ):
+            path = download_image(image, Path(directory), None, cookies=[
+                {"name": "session", "value": "test-only", "domain": ".pixai.art", "path": "/", "secure": True}])
+            self.assertEqual(path.name, "from-PixAI-task-0.webp")
+            self.assertIn(b"original prompt", path.read_bytes())
+            self.assertFalse(list(Path(directory).glob("*.part")))
+        opener.open.assert_called_once()
+        self.assertIsNone(opener.open.call_args.args[0].get_header("Authorization"))
+
     @staticmethod
     def rest_task(task_id="new", created_at="2026-10-24T00:00:00Z"):
         return {"id": task_id, "status": "completed", "createdAt": created_at,
