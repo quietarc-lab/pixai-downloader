@@ -24,6 +24,9 @@ from pixai_downloader import (
     PixAIWebSession,
     register_local_image_names,
     _terminate_process_tree,
+    _listening_pid,
+    _command_line_uses_profile,
+    _terminate_leftover_chrome,
     _history_scan_plan,
     PixAIError,
     AuthenticationRequired,
@@ -489,6 +492,71 @@ class PixAIDownloaderTests(unittest.TestCase):
             ["taskkill", "/PID", "4321", "/T", "/F"],
         )
         process.wait.assert_called_once_with(timeout=15)
+
+    def test_listening_pid_parses_netstat_output(self):
+        netstat = (
+            "  TCP    127.0.0.1:9222         0.0.0.0:0              LISTENING       7088\n"
+            "  TCP    127.0.0.1:9222         127.0.0.1:51000        ESTABLISHED     7088\n"
+            "  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1234\n"
+        )
+        with patch(
+            "pixai_downloader.subprocess.run",
+            return_value=subprocess.CompletedProcess(["netstat"], 0, stdout=netstat),
+        ):
+            self.assertEqual(_listening_pid(9222), 7088)
+            self.assertIsNone(_listening_pid(9223))
+
+    def test_command_line_uses_profile_matching(self):
+        profile = Path("C:/Users/test/Projects/pixai/.pixai-chrome-profile")
+        good = (
+            '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" '
+            "--remote-debugging-port=9222 "
+            "--user-data-dir=C:\\Users\\test\\Projects\\pixai\\.pixai-chrome-profile "
+            "--headless=new"
+        )
+        self.assertTrue(_command_line_uses_profile(good, profile))
+        other = good.replace(".pixai-chrome-profile", "Default")
+        self.assertFalse(_command_line_uses_profile(other, profile))
+        self.assertFalse(_command_line_uses_profile(None, profile))
+        self.assertFalse(_command_line_uses_profile("", profile))
+
+    def test_terminate_leftover_chrome_kills_verified_profile(self):
+        profile = Path("C:/Users/test/Projects/pixai/.pixai-chrome-profile")
+        command_line = "chrome.exe --user-data-dir=" + str(profile) + " --headless=new"
+        with patch("pixai_downloader._listening_pid", return_value=7088), patch(
+            "pixai_downloader._process_command_line", return_value=command_line
+        ), patch(
+            "pixai_downloader.subprocess.run",
+            return_value=subprocess.CompletedProcess(["taskkill"], 0),
+        ) as run, patch("pixai_downloader._cdp_version", return_value=None):
+            self.assertTrue(
+                _terminate_leftover_chrome(9222, profile, reason="test")
+            )
+        run.assert_called_once()
+        self.assertEqual(
+            run.call_args.args[0],
+            ["taskkill", "/PID", "7088", "/T", "/F"],
+        )
+
+    def test_terminate_leftover_chrome_refuses_unverified_process(self):
+        profile = Path("C:/Users/test/Projects/pixai/.pixai-chrome-profile")
+        command_line = "chrome.exe --user-data-dir=C:\\Users\\test\\Other --headless=new"
+        with patch("pixai_downloader._listening_pid", return_value=7088), patch(
+            "pixai_downloader._process_command_line", return_value=command_line
+        ), patch("pixai_downloader.subprocess.run") as run:
+            self.assertFalse(
+                _terminate_leftover_chrome(9222, profile, reason="test")
+            )
+        run.assert_not_called()
+
+    def test_terminate_leftover_chrome_without_listening_pid(self):
+        with patch("pixai_downloader._listening_pid", return_value=None), patch(
+            "pixai_downloader.subprocess.run"
+        ) as run:
+            self.assertFalse(
+                _terminate_leftover_chrome(9222, Path("profile"), reason="test")
+            )
+        run.assert_not_called()
 
     def test_existing_cdp_connection_is_not_terminated(self):
         session = PixAIWebSession(Path(".pixai-chrome-profile"), headless=True)

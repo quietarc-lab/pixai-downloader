@@ -183,6 +183,140 @@ def _terminate_process_tree(process: Any, *, reason: str) -> bool:
     return True
 
 
+def _listening_pid(port: int) -> int | None:
+    """Return the PID of the process listening on a local TCP port, or None.
+
+    Windows only; uses netstat so no extra dependency is required.
+    """
+
+    if os.name != "nt":
+        return None
+    try:
+        result = subprocess.run(
+            ["netstat", "-ano", "-p", "TCP"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0] != "TCP" or parts[3] != "LISTENING":
+            continue
+        local_address = parts[1]
+        if local_address.rsplit(":", 1)[-1] != str(port):
+            continue
+        if not local_address.startswith(("127.0.0.1:", "0.0.0.0:", "[::1]:")):
+            continue
+        try:
+            return int(parts[4])
+        except ValueError:
+            return None
+    return None
+
+
+def _process_command_line(pid: int) -> str | None:
+    """Return the command line of a Windows process, or None when unknown."""
+
+    if os.name != "nt":
+        return None
+    try:
+        result = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    command_line = (result.stdout or "").strip()
+    return command_line or None
+
+
+def _command_line_uses_profile(command_line: str | None, profile_dir: Path) -> bool:
+    """Return whether a command line launches Chrome with our profile.
+
+    This is the identity check that keeps the leftover cleanup from ever
+    touching a browser that is not the dedicated downloader Chrome.
+    """
+
+    if not command_line:
+        return False
+    normalized = command_line.replace('"', "").replace("/", "\\").lower()
+    needle = "--user-data-dir=" + str(profile_dir.resolve()).replace("/", "\\").lower()
+    return needle in normalized
+
+
+def _terminate_leftover_chrome(port: int, profile_dir: Path, *, reason: str) -> bool:
+    """Terminate a leftover dedicated Chrome that still holds the CDP port.
+
+    A process is terminated only when its command line proves it uses the
+    dedicated profile. Anything else is left untouched so an unrelated
+    browser is never closed.
+    """
+
+    pid = _listening_pid(port)
+    if pid is None:
+        LOGGER.warning(
+            "CDPポート %s の待受プロセスを特定できなかったため、残存Chromeの終了を見送ります",
+            port,
+        )
+        return False
+
+    if not _command_line_uses_profile(_process_command_line(pid), profile_dir):
+        LOGGER.warning(
+            "CDPポート %s のプロセス (PID=%s) が専用プロファイルのChromeと確認できないため、終了を見送ります",
+            port,
+            pid,
+        )
+        return False
+
+    try:
+        result = subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOGGER.warning("残存Chromeのプロセスツリー終了に失敗しました (PID=%s): %s", pid, exc)
+        return False
+    if result.returncode != 0:
+        LOGGER.warning(
+            "残存Chromeのプロセスツリー終了に失敗しました (PID=%s, code=%s)",
+            pid,
+            result.returncode,
+        )
+        return False
+
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if _cdp_version(port) is None:
+            LOGGER.info(
+                "残存していた専用Chromeをプロセスツリーごと終了しました (PID=%s, 理由=%s)",
+                pid,
+                reason,
+            )
+            return True
+        time.sleep(0.25)
+
+    LOGGER.warning(
+        "残存Chromeの終了後にCDPポート %s の解放を確認できませんでした (PID=%s)",
+        port,
+        pid,
+    )
+    return False
+
+
 def compact_timestamp(value: str | None) -> str:
     """Return a filename-safe timestamp, or ``unknown`` for missing values."""
 
@@ -884,6 +1018,15 @@ class PixAIWebSession:
 
             self._playwright = sync_playwright().start()
             self.profile_dir.mkdir(parents=True, exist_ok=True)
+            if _cdp_version(self.cdp_port) is not None:
+                # A previous run may have left its dedicated Chrome behind.
+                # Terminate it when it is verifiably ours so this run starts
+                # from a fresh browser instead of inheriting the leftover.
+                _terminate_leftover_chrome(
+                    self.cdp_port,
+                    self.profile_dir,
+                    reason="起動時の残存整理",
+                )
             if _cdp_version(self.cdp_port) is None:
                 chrome_path = _find_chrome_executable()
                 chrome_args = [
